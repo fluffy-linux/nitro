@@ -1714,6 +1714,12 @@ reexec(const char *bin, const char *ns, const char *reply)
 		oldns = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
 		if (nsfd < 0 || oldns < 0)
 			goto fail;
+		/* setns refuses a mount namespace to a process sharing its
+		   root and working directory with another (EINVAL), as pid 1
+		   does with the kernel's threads (it is started with
+		   CLONE_FS): nitro's own first */
+		if (unshare(CLONE_FS) < 0)
+			goto fail;
 	}
 	statefd = memfd_create("nitro-state", 0);
 	if (statefd < 0 ||
