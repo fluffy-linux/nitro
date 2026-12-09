@@ -215,6 +215,9 @@ Where COMMAND is one of:
 - rescan: re-read `/etc/nitro`, start added daemons, stop removed daemons
 - Shutdown: shutdown (poweroff) the system
 - Reboot: reboot the system
+- Reexec PROGRAM [NAMESPACE]: re-execute nitro as PROGRAM (Linux only),
+  optionally in the mount namespace NAMESPACE (`/proc/PID/ns/mnt`),
+  keeping every service running; then rescan
 
 See nitroctl(1) for full details.
 

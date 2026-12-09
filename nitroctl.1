@@ -108,6 +108,32 @@ are running
 Request system reboot.
 .It Cm Shutdown
 Request system shutdown.
+.It Cm Reexec Ar program Op Ar namespace
+Linux only:
+request that
+.Nm nitro
+re-execute itself as
+.Ar program ,
+keeping every service as it is,
+and wait until the new program answers.
+With
+.Ar namespace ,
+the path of a mount namespace such as
+.Pa /proc/ Ns Ar pid Ns Pa /ns/mnt ,
+it enters that namespace first, and
+.Ar program
+is opened before, as
+.Nm nitro
+sees it (for one in that namespace,
+.Pa /proc/ Ns Ar pid Ns Pa /root/ Ns Ar path ) .
+Running services stay in the namespace they started in; services
+started later start in the new one.
+The service directory is then rescanned.
+If the re-execution fails,
+.Nm nitro
+carries on as before and
+.Nm
+exits with status 1.
 .El
 .Pp
 Note that requesting multiple transitions in a single invocation

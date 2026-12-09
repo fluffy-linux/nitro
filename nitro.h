@@ -55,6 +55,7 @@ enum tags {
 	T_CMD_REBOOT      = 128,
 	T_CMD_SIGNAL      = 129,
 	T_CMD_READY       = 130,
+	T_CMD_REEXEC      = 131, // payload: program path, NUL, mount namespace path
 };
 
 enum internal_commands {

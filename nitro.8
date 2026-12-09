@@ -136,6 +136,18 @@ This script is run after all services are stopped.
 When it exits, the root file system is remounted read-only
 and the system shuts down/reboots.
 .El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev NITRO_STATE_FD
+Set by
+.Nm
+for the program it re-executes as
+.Pq Cm Reexec No in Xr nitroctl 1 :
+a file descriptor holding its state, from which the new
+.Nm
+takes its services over without restarting them.
+It is removed from the environment the services get.
+.El
 .Sh EXIT STATUS
 .Nm
 tries hard not to exit, being used as pid 1.

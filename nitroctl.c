@@ -42,6 +42,8 @@ struct request {
 	char *service;
 	unsigned char signal;
 	char notifypath[128];
+	char *payload;          /* T_CMD_REEXEC's: program, NUL, namespace */
+	size_t payloadlen;
 };
 
 struct request *reqs;
@@ -334,6 +336,19 @@ handle_request(int i)
 	char buffer[256];
 	char *buf = buffer;
 
+	if (reqs[i].cmd == T_CMD_REEXEC) {
+		if (reqs[i].payloadlen > sizeof buffer - 4) {
+			fprintf(stderr, "nitroctl: paths too long\n");
+			return 111;
+		}
+		*buf++ = reqs[i].payloadlen;
+		*buf++ = 0;
+		*buf++ = T_CMD_REEXEC;
+		memcpy(buf, reqs[i].payload, reqs[i].payloadlen);
+		buf += reqs[i].payloadlen;
+		goto send;
+	}
+
 	if (strlen(sv) > 64) {
 		fprintf(stderr, "nitroctl: service name too long: %s\n", sv);
 		return 111;
@@ -356,6 +371,7 @@ handle_request(int i)
 	memcpy(buf, sv, len);
 	buf += len;
 
+send: ;
 	int r = sendto(fds[i].fd, buffer, buf - buffer,
 	    MSG_DONTWAIT, (struct sockaddr *)&sockaddr, sizeof sockaddr);
 
@@ -389,7 +405,10 @@ handle_response(int i)
 	unsigned char *buf = buffer;
 	unsigned char *bufe = buffer + rd;
 
-	if (spat_tag(buf) == T_ESRCH) {
+	if (spat_tag(buf) == T_ESRCH && reqs[i].cmd == T_CMD_REEXEC) {
+		fprintf(stderr, "nitroctl: nitro did not re-execute (see its log)\n");
+		return 1;
+	} else if (spat_tag(buf) == T_ESRCH) {
 		fprintf(stderr, "nitroctl: no such service '%s'\n",
 		    reqs[i].service);
 		return 111;
@@ -714,6 +733,23 @@ init_usage:
 		reqs[maxreq++] = (struct request){ .cmd = T_CMD_REBOOT };
 	else if (streq(cmd, "Shutdown"))
 		reqs[maxreq++] = (struct request){ .cmd = T_CMD_SHUTDOWN };
+	else if (streq(cmd, "Reexec") && (argc == 2 || argc == 3)) {
+		/* PROGRAM [NAMESPACE], absolute, as nitro opens them */
+		char bin[PATH_MAX], ns[PATH_MAX] = "";
+		abspath(argv[1], bin, sizeof bin);
+		if (argc == 3)
+			abspath(argv[2], ns, sizeof ns);
+		size_t n = strlen(bin) + 1 + strlen(ns);
+		char *payload = malloc(n + 1);
+		if (!payload) {
+			perror("malloc");
+			exit(111);
+		}
+		memcpy(payload, bin, strlen(bin) + 1);
+		memcpy(payload + strlen(bin) + 1, ns, strlen(ns) + 1);
+		reqs[maxreq++] = (struct request){ .cmd = T_CMD_REEXEC,
+		    .payload = payload, .payloadlen = n };
+	}
 	else if (streq(cmd, "events"))
 		return print_events();
 	else if (argc > 1 && (
