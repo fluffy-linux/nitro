@@ -15,6 +15,15 @@ Every directory inside
 .Ar dir
 .Pq by default: Pa /etc/nitro
 defines a service.
+.Ar dir
+may be a list of directories separated by
+.Sq \&: ,
+where a whole
+.Sq *
+component matches every name, such as
+.Ql /sw/*/etc/nitro:/etc/nitro ;
+a service in a later directory overrides one of the same name
+in an earlier one.
 .Pp
 When used as init, and the argument
 .Ar dir

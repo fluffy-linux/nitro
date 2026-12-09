@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <limits.h>
 #include <paths.h>
 #include <poll.h>
@@ -112,6 +113,7 @@ enum process_events {
 
 struct service {
 	char name[64];
+	char dir[PATH_MAX];     /* its directory, for name@x that of name@ */
 	deadline startstop;
 	deadline deadline;
 	int timeout;
@@ -141,7 +143,6 @@ int controlsock;
 int nullfd;
 int selfpipe[2];
 int globallog[2];
-DIR *cwd;
 DIR *notifydir;
 char notifypath[256];
 const char *control_socket_path;
@@ -284,10 +285,44 @@ exec3(const char *cmd, const char *arg1, char *arg2, char *arg3)
 	return execve(cmd, argv, child_environ);
 }
 
+/* service_dir: the directory of service NAME (of its template name@
+ * for an instance name@x) into BUF: the last directory of the search
+ * list servicedir that has one, so a later directory overrides an
+ * earlier one; -1 if none has it. */
+int
+service_dir(const char *name, char *buf, char *bufe)
+{
+	char pat[PATH_MAX];
+	char *n = pat + sprn(pat, pat + sizeof pat, "{%s}/", servicedir);
+	stecpy(n, pat + sizeof pat, name);
+	char *instance = strchr(n, '@');
+	if (instance)
+		instance[1] = 0;
+
+	glob_t g;
+	int r = glob(pat, GLOB_PATHS | GLOB_ONLYDIR, 0, &g);
+	if (r == 0)
+		stecpy(buf, bufe, g.gl_pathv[g.gl_pathc - 1]);
+	globfree(&g);
+	return r == 0 ? 0 : -1;
+}
+
+/* sys_file: SYS's FILE (setup, finish, fatal, ...) into BUF. */
+int
+sys_file(const char *file, char *buf, char *bufe)
+{
+	if (service_dir("SYS", buf, bufe) < 0)
+		return -1;
+	sprn(buf + strlen(buf), bufe, "/%s", file);
+	return 0;
+}
+
 int
 panic()
 {
-	exec1("SYS/fatal", 0);
+	char path[PATH_MAX];
+	if (sys_file("fatal", path, path + sizeof path) == 0)
+		exec1(path, 0);
 	exit(111);
 }
 
@@ -307,36 +342,13 @@ stat_slash(const char *dir, const char *name, struct stat *st)
 	return stat(buf, st);
 }
 
-int
-stat_slash_to_at(const char *dir, const char *name, struct stat *st)
-{
-	char *instance = strchr(dir, '@');
-	char t = 0;
-	if (instance) {
-		instance++;
-		t = *instance;
-		*instance = 0;
-	}
-	int r = stat_slash(dir, name, st);
-	if (instance)
-		*instance = t;
-	return r;
-}
-
 static int
-chdir_at(char *dir, char **instance)
+chdir_at(int i, char **instance)
 {
-	*instance = strchr(dir, '@');
-	char s = 0;
-	if (*instance) {
-		(*instance)++;
-		s = **instance;
-		**instance = 0;
-	}
-	int r = chdir(dir);
+	*instance = strchr(services[i].name, '@');
 	if (*instance)
-		**instance = s;
-	return r;
+		(*instance)++;
+	return chdir(services[i].dir);
 }
 
 int
@@ -368,13 +380,7 @@ int
 notification_fd(int i)
 {
 	char buf[PATH_MAX];
-	char *instance = strchr(services[i].name, '@');
-	if (instance)
-		*instance = 0;
-	sprn(buf, buf + sizeof buf, "%s%s/notification-fd",
-	    services[i].name, ("@" + !instance));
-	if (instance)
-		*instance = '@';
+	sprn(buf, buf + sizeof buf, "%s/notification-fd", services[i].dir);
 
 	int fd = open(buf, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
@@ -400,13 +406,13 @@ proc_launch(int i)
 	services[i].setuppid = 0;
 
 	struct stat st;
-	if (stat_slash_to_at(services[i].name, "run", &st) < 0 && errno == ENOENT) {
+	if (stat_slash(services[i].dir, "run", &st) < 0 && errno == ENOENT) {
 		services[i].pid = 0;
 		services[i].startstop = time_now();
 		services[i].state = PROC_ONESHOT;
 		services[i].timeout = 0;
 		services[i].deadline = 0;
-		if (stat_slash_to_at(services[i].name, ".", &st) < 0 && errno == ENOENT)
+		if (stat_slash(services[i].dir, ".", &st) < 0 && errno == ENOENT)
 			goto fatal;
 		notify(i);
 
@@ -443,7 +449,7 @@ proc_launch(int i)
 	pid_t child = fork();
 	if (child == 0) {
 		char *instance;
-		if (chdir_at(services[i].name, &instance) < 0)
+		if (chdir_at(i, &instance) < 0)
 			_exit(127);
 
 		setsid();
@@ -544,7 +550,7 @@ proc_setup(int i)
 			}
 
 	struct stat st;
-	if (stat_slash_to_at(services[i].name, "setup", &st) < 0 && errno == ENOENT) {
+	if (stat_slash(services[i].dir, "setup", &st) < 0 && errno == ENOENT) {
 		services[i].state = PROC_SETUP;
 		process_step(i, EVNT_SETUP);
 		return;
@@ -553,7 +559,7 @@ proc_setup(int i)
 	pid_t child = fork();
 	if (child == 0) {
 		char *instance;
-		if (chdir_at(services[i].name, &instance) < 0)
+		if (chdir_at(i, &instance) < 0)
 			_exit(111);
 
 		setsid();
@@ -602,7 +608,7 @@ proc_finish(int i)
 		return;
 
 	struct stat st;
-	if (stat_slash_to_at(services[i].name, "finish", &st) < 0 && errno == ENOENT) {
+	if (stat_slash(services[i].dir, "finish", &st) < 0 && errno == ENOENT) {
 		process_step(i, EVNT_FINISHED);
 		return;
 	}
@@ -629,7 +635,7 @@ proc_finish(int i)
 	pid_t child = fork();
 	if (child == 0) {
 		char *instance;
-		if (chdir_at(services[i].name, &instance) < 0)
+		if (chdir_at(i, &instance) < 0)
 			_exit(127);
 
 		dup2(nullfd, 0);
@@ -668,13 +674,7 @@ int
 downsig(int i)
 {
 	char buf[PATH_MAX];
-	char *instance = strchr(services[i].name, '@');
-	if (instance)
-		*instance = 0;
-	sprn(buf, buf + sizeof buf, "%s%s/down-signal",
-	    services[i].name, ("@" + !instance));
-	if (instance)
-		*instance = '@';
+	sprn(buf, buf + sizeof buf, "%s/down-signal", services[i].dir);
 
 	int fd = open(buf, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
@@ -1050,6 +1050,8 @@ find_service(const char *name)
 int
 add_service(const char *name)
 {
+	char dir[PATH_MAX];
+	int found = service_dir(name, dir, dir + sizeof dir) == 0;
 	int i;
 	for (i = 0; i < max_service; i++)
 		if (strcmp(services[i].name, name) == 0)
@@ -1058,8 +1060,9 @@ add_service(const char *name)
 	struct stat st;
 	if (strcmp(name, "SYS") != 0 &&
 	    strcmp(name, ".SHUTDOWN") != 0 &&
-	    stat_slash_to_at(name, "run", &st) != 0 &&
-	    stat_slash_to_at(name, "setup", &st) != 0) {
+	    (!found ||
+	    (stat_slash(dir, "run", &st) != 0 &&
+	    stat_slash(dir, "setup", &st) != 0))) {
 		prn(2, "- nitro: no such service: %s\n", name);
 		return -1;
 	}
@@ -1076,6 +1079,7 @@ add_service(const char *name)
 	max_service++;
 
 	stecpy(services[i].name, services[i].name + sizeof services[i].name, name);
+	stecpy(services[i].dir, services[i].dir + sizeof services[i].dir, name);
 	services[i].pid = 0;
 	services[i].state = PROC_DELAY;
 	services[i].startstop = time_now();
@@ -1091,6 +1095,8 @@ add_service(const char *name)
 		services[i].log_in[0] = PENDING_FD;
 
 refresh_log:
+	if (found)
+		stecpy(services[i].dir, services[i].dir + sizeof services[i].dir, dir);
  	if (services[i].log_out[1] == PENDING_FD)
 		return i;
 
@@ -1099,16 +1105,10 @@ refresh_log:
 
 	char log_target[PATH_MAX];
 	char log_link[PATH_MAX];
-	char s = 0;
 	char *instance = strchr(name, '@');
-	if (instance) {
-		instance++;
-		s = *instance;
-		*instance = 0;
-	}
-	sprn(log_link, log_link + sizeof log_link, "%s/log", name);
 	if (instance)
-		*instance = s;
+		instance++;
+	sprn(log_link, log_link + sizeof log_link, "%s/log", services[i].dir);
 
 	ssize_t r = readlink(log_link, log_target, sizeof log_target - 1);
 	if (r < 0) {
@@ -1118,8 +1118,7 @@ refresh_log:
 		    strncmp(services[i].name, "LOG@", 4) != 0 &&   // no loops
 		    strcmp(services[i].name, "LOG") != 0 &&        // no loops
 		    strcmp(services[i].name, "SYS") != 0 &&        // too soon
-		    stat("LOG@", &st) == 0 &&
-		    S_ISDIR(st.st_mode))
+		    service_dir("LOG@", dir, dir + sizeof dir) == 0)
 			stecpy(log_target, log_target + sizeof log_target,
 			    "LOG@");
 		else
@@ -1166,38 +1165,6 @@ refresh_log:
 	return i;
 }
 
-static void
-reopendir(DIR **d)
-{
-#ifdef REOPEN_USE_CLOSEDIR
-	DIR *newd = opendir(servicedir);
-	if (!newd)
-		return;
-	closedir(*d);
-	*d = newd;
-	(void)!fchdir(dirfd(newd));
-#else
-
-	// avoid OpenBSD bug: ensure we hit end, so rewinddir forces re-read.
-	while (readdir(*d))
-		;
-
-#ifdef REOPEN_USE_DUP_HACK
-	// this fiddles in the internals of DIR, use only if you vetted
-	// your libc to tolerate this!
-	int fd = open(servicedir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd >= 0) {
-		if (dup3(fd, dirfd(*d), O_CLOEXEC) < 0)
-			close(fd);
-		else
-			(void)!fchdir(dirfd(*d));
-	}
-#endif
-
-	rewinddir(*d);
-#endif
-}
-
 void
 rescan()
 {
@@ -1206,14 +1173,28 @@ rescan()
 	for (i = 0; i < max_service; i++)
 		services[i].seen = 0;
 
-	reopendir(&cwd);
+	/* every entry of every directory of the search list, in order;
+	   of two of the same name, the later one's */
+	glob_t dirs, ents = { 0 };
+	glob(servicedir, GLOB_PATHS | GLOB_ONLYDIR, 0, &dirs);
+	for (size_t d = 0; d < dirs.gl_pathc; d++) {
+		char pat[PATH_MAX];
+		sprn(pat, pat + sizeof pat, "%s/*", dirs.gl_pathv[d]);
+		glob(pat, GLOB_APPEND, 0, &ents);
+	}
+	globfree(&dirs);
 
-	struct dirent *ent;
-	while ((ent = readdir(cwd))) {
-		char *name = ent->d_name;
+	for (size_t e = 0; e < ents.gl_pathc; e++) {
+		char *name = strrchr(ents.gl_pathv[e], '/') + 1;
 		struct stat st;
 
-		if (stat(name, &st) < 0)
+		int later = 0;
+		for (size_t f = e + 1; f < ents.gl_pathc && !later; f++)
+			later = strcmp(strrchr(ents.gl_pathv[f], '/') + 1, name) == 0;
+		if (later)
+			continue;
+
+		if (stat(ents.gl_pathv[e], &st) < 0)
 			continue;
 		if (!S_ISDIR(st.st_mode))
 			continue;
@@ -1238,13 +1219,14 @@ rescan()
 		if (i < 0)
 			continue;
 
-		if (created && stat_slash(name, "down", &st) == 0) {
+		if (created && stat_slash(ents.gl_pathv[e], "down", &st) == 0) {
 			services[i].state = PROC_DOWN;
 			services[i].timeout = 0;
 		}
 
 		services[i].seen = 1;
 	}
+	globfree(&ents);
 
 	// iterate backwards so we can zap
 	for (i = max_service - 1; i >= 0; i--) {
@@ -1319,7 +1301,9 @@ do_shutdown()
 #endif
 
 		struct stat st;
-		if (stat("SYS/finish", &st) == 0) {
+		char path[PATH_MAX];
+		if (sys_file("finish", path, path + sizeof path) == 0 &&
+		    stat(path, &st) == 0) {
 			int b = add_service("SYS");
 			services[b].state = PROC_ONESHOT;
 			process_step(b, EVNT_WANT_DOWN);
@@ -1596,16 +1580,15 @@ handle_control_sock()
 	case T_CMD_RESTART:
 	case T_CMD_READY:
 	{
-		struct stat st;
-
 		if (len == 0)
 			goto fail;
 
 		int i;
+		char dir[PATH_MAX];
 		if ((cmd != T_CMD_DOWN || find_service("SYS") != -1) &&
 		    cmd != T_CMD_READY &&
 		    valid_service_name(sv) &&
-		    stat_slash_to_at(sv, ".", &st) == 0)
+		    service_dir(sv, dir, dir + sizeof dir) == 0)
 			i = add_service(sv);
 		else
 			i = find_service(sv);
@@ -1958,12 +1941,10 @@ main(int argc, char *argv[])
 	if (real_pid1 && (strcmp(servicedir, "S") == 0 || strcmp(servicedir, "single") == 0))
 		servicedir = "/etc/nitro.single";
 
-	cwd = opendir(servicedir);
-	if (!cwd)
-		fatal("opendir '%s': errno=%d\n", servicedir, errno);
-
-	if (fchdir(dirfd(cwd)) < 0)
-		fatal("fchdir to '%s': errno=%d\n", servicedir, errno);
+	glob_t g;
+	if (glob(servicedir, GLOB_PATHS | GLOB_ONLYDIR, 0, &g) != 0)
+		fatal("no service directory '%s'\n", servicedir);
+	globfree(&g);
 
 	if (pipe2(selfpipe, O_NONBLOCK | O_CLOEXEC) < 0)
 		fatal("selfpipe pipe: errno=%d\n", errno);
@@ -1993,11 +1974,13 @@ main(int argc, char *argv[])
 	prn(2, "- nitro: booting\n");
 
 	struct stat st;
-	if (stat("SYS/setup", &st) == 0) {
+	char path[PATH_MAX];
+	if (sys_file("setup", path, path + sizeof path) == 0 &&
+	    stat(path, &st) == 0) {
 		int b = add_service("SYS");
 		process_step(b, EVNT_WANT_UP);
 	} else {
-		if (stat("LOG", &st) == 0) {
+		if (service_dir("LOG", path, path + sizeof path) == 0) {
 			int l = add_service("LOG");
 			process_step(l, EVNT_WANT_UP);
 		}
@@ -2124,17 +2107,20 @@ again:
 	close(controlsock);
 	unlink(control_socket_path);
 
-	exec1("SYS/reincarnate", 0);
-	if (errno != ENOENT)
-		prn(2, "- nitro: SYS/reincarnate failed to exec: errno=%d\n", errno);
+	if (sys_file("reincarnate", path, path + sizeof path) == 0) {
+		exec1(path, 0);
+		if (errno != ENOENT)
+			prn(2, "- nitro: SYS/reincarnate failed to exec: errno=%d\n", errno);
+	}
 
-	if (access("SYS/final", X_OK) == 0) {
+	if (sys_file("final", path, path + sizeof path) == 0 &&
+	    access(path, X_OK) == 0) {
 		prn(2, "- nitro: SYS/final starting\n");
 		pid_t child = fork();
 		if (child < 0) {
 			prn(2, "- nitro: SYS/final failed to exec: errno=%d\n", errno);
 		} else if (child == 0) {
-			exec1("SYS/final", want_reboot ? "reboot" : "shutdown");
+			exec1(path, want_reboot ? "reboot" : "shutdown");
 			_exit(127);
 		} else {
 			int wstatus = 0;

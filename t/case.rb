@@ -116,7 +116,7 @@ def testcase(svdir, timeout=60, &block)
 
     cmd = "#{Dir.pwd}/nitro #{svdir}"
     cmd = "reap -v #{cmd}"  if `sh -c "command -v reap"`.size > 0
-    pid = Process.spawn(cmd)
+    pid = Process.spawn("exec #{cmd}")  # no shell left as parent
     Thread.new {
       begin
         Process.wait(pid)
