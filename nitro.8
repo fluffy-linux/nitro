@@ -97,24 +97,6 @@ Then
 .Nm
 considers the service UP.
 .El
-.Pp
-On Linux,
-.Pa setup ,
-.Pa run
-and
-.Pa finish
-each start in a mount namespace of their own, a copy of
-.Nm Ns 's
-.Pq see Xr unshare 2 ;
-mount propagation is left as it is, so a mount shared with
-.Nm Ns 's
-namespace stays shared, but one private there is seen as it was
-when the service started, until it starts again.
-The scripts of
-.Pa SYS
-run in
-.Nm Ns 's
-own namespace.
 .Sh SOCKET CONFIGURATION
 .Nm
 uses a single Unix socket for control.
