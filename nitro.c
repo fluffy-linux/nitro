@@ -14,6 +14,7 @@
 #ifdef __linux__
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sched.h>
 #endif
 #ifdef __NetBSD__
 #include <sys/mount.h>
@@ -342,6 +343,28 @@ stat_slash(const char *dir, const char *name, struct stat *st)
 	return stat(buf, st);
 }
 
+/* own_mounts: the calling child of service I (before it execs setup,
+ * run or finish) in a mount namespace of its own, a copy of nitro's
+ * (unshare(2), CLONE_NEWNS).  Propagation is left as it is: a mount
+ * nitro's namespace shares with others stays shared, so mounts made by
+ * the system and by the service still reach each other; one that is
+ * private in nitro's namespace is the service's own copy from then on,
+ * pinned: what nitro's namespace mounts over it later is not seen by
+ * the service until it starts again.  (A system replacing a tree of
+ * programs under nitro keeps each running service on the tree it
+ * started on, and nitroctl restart puts it on the new one.)  SYS's
+ * scripts stay in nitro's namespace: they set up and tear down nitro's
+ * own system.  Where nitro may not (not root), the service shares
+ * nitro's namespace, as before. */
+static void
+own_mounts(int i)
+{
+#ifdef __linux__
+	if (strcmp(services[i].name, "SYS") != 0)
+		(void)unshare(CLONE_NEWNS);
+#endif
+}
+
 static int
 chdir_at(int i, char **instance)
 {
@@ -448,6 +471,8 @@ proc_launch(int i)
 
 	pid_t child = fork();
 	if (child == 0) {
+		own_mounts(i);
+
 		char *instance;
 		if (chdir_at(i, &instance) < 0)
 			_exit(127);
@@ -558,6 +583,8 @@ proc_setup(int i)
 
 	pid_t child = fork();
 	if (child == 0) {
+		own_mounts(i);
+
 		char *instance;
 		if (chdir_at(i, &instance) < 0)
 			_exit(111);
@@ -634,6 +661,8 @@ proc_finish(int i)
 
 	pid_t child = fork();
 	if (child == 0) {
+		own_mounts(i);
+
 		char *instance;
 		if (chdir_at(i, &instance) < 0)
 			_exit(127);
