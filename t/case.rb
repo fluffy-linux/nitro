@@ -87,6 +87,8 @@ def testcase(svdir, timeout=60, &block)
   
   Timeout.timeout(timeout) {
     ENV["NITRO_SOCK"] = File.join(tmpdir, "nitro.sock")
+    # never the host's journald: a test of the journal sets its own
+    ENV["NITRO_JOURNAL"] ||= File.join(tmpdir, "no-journal")
 
     sock = Socket.new(:UNIX, :DGRAM, 0)
     sock.bind(Addrinfo.unix(File.join(tmpdir, "notify", "ALL,#{$$}")))
@@ -172,3 +174,60 @@ def match_seq?(events, seq)
     raise "unmatched suffix: #{seq}"
   end
 end
+
+# FakeJournal: a stand-in for journald's stdout stream socket at PATH,
+# keeping what each connection sent, in order, once it is closed or
+# while it's open (streams).
+class FakeJournal
+  attr_reader :path
+
+  def initialize(path)
+    @path = path
+    @lock = Mutex.new
+    @streams = []
+    @clients = []
+    @server = UNIXServer.new(path)
+    @thread = Thread.new {
+      loop {
+        c = begin @server.accept rescue break end
+        s = +""
+        @lock.synchronize { @streams << s; @clients << c }
+        Thread.new {
+          loop {
+            d = begin c.readpartial(4096) rescue break end
+            @lock.synchronize { s << d }
+          }
+        }
+      }
+    }
+  end
+
+  def streams
+    @lock.synchronize { @streams.map(&:dup) }
+  end
+
+  # the streams whose header names IDENT
+  def streams_of(ident)
+    streams.select { |s| s.start_with?("#{ident}\n") }
+  end
+
+  # the stream of IDENT that has WANT, once it has
+  def wait_for(ident, want)
+    50.times {
+      s = streams_of(ident).find { |x| x.include?(want) }
+      return s  if s
+      sleep 0.1
+    }
+    raise "journal: no #{want.inspect} from #{ident}: #{streams.inspect}"
+  end
+
+  # journald gone: the socket closed, every stream with it, the
+  # socket's file left behind (connecting to it is refused)
+  def crash
+    @server.close
+    @thread.join
+    @lock.synchronize { @clients.each { |c| c.close rescue nil } }
+  end
+end
+
+HEADER = "%s\n%s.service\n6\n1\n0\n0\n0\n"

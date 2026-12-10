@@ -150,6 +150,7 @@ DIR *notifydir;
 char notifypath[256];
 const char *control_socket_path;
 const char *servicedir = "/etc/nitro";
+const char *journal_path = "/run/systemd/journal/stdout";
 
 long total_reaps;
 long total_sv_reaps;
@@ -427,6 +428,66 @@ notification_fd(int i)
 	return n;
 }
 
+/* journal_stream: fds 1 and 2 of service i's child connected to
+ * journald's stdout stream socket (journal_path), as systemd connects
+ * a unit's: the stream header first, which names the service, so that
+ * journald labels every line (SYSLOG_IDENTIFIER the service's name, and
+ * _SYSTEMD_UNIT name.service, which journald takes from a root peer);
+ * the priority info, a "<N>" prefix taken as a line's own, and nothing
+ * forwarded.  Run in the child, never in nitro: connect is nonblocking,
+ * so a journald that isn't there, isn't listening, or whose queue is
+ * full fails it at once.  -1, and fds 1 and 2 untouched, if the stream
+ * couldn't be made. */
+static int
+journal_stream(int i)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	char hdr[sizeof services[i].name * 2 + 32];
+
+	if (strlen(journal_path) >= sizeof addr.sun_path)
+		return -1;
+	stecpy(addr.sun_path, addr.sun_path + sizeof addr.sun_path, journal_path);
+
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0)
+		goto fail;
+	shutdown(fd, SHUT_RD);      /* journald never writes back */
+	int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0)
+		goto fail;
+
+	size_t n = sprn(hdr, hdr + sizeof hdr, "%s\n%s.service\n6\n1\n0\n0\n0\n",
+	    services[i].name, services[i].name);
+	if (safe_write(fd, hdr, n) < 0)
+		goto fail;
+
+	dup2(fd, 1);
+	dup2(fd, 2);
+	close(fd);
+	return 0;
+
+fail:
+	close(fd);
+	return -1;
+}
+
+/* child_output: fd 1 of service i's setup, run or finish: its log
+ * service's pipe if it has one; else journald's stream (fd 2 too);
+ * else LOG's pipe while LOG runs; else nitro's own, the console. */
+static void
+child_output(int i)
+{
+	if (services[i].log_out[1] != -1)
+		dup2(services[i].log_out[1], 1);
+	else if (journal_stream(i) == 0)
+		;
+	else if (globallog[1] > 0)
+		dup2(globallog[1], 1);
+	// else keep fd 1 to /dev/console
+}
+
 void
 proc_launch(int i)
 {
@@ -490,11 +551,7 @@ proc_launch(int i)
 			else
 				dup2(nullfd, 0);
 
-			if (services[i].log_out[1] != -1)
-				dup2(services[i].log_out[1], 1);
-			else if (globallog[1] > 0)
-				dup2(globallog[1], 1);
-			// else keep fd 1 to /dev/console
+			child_output(i);
 		}
 
 		if (notificationfd > 0)
@@ -612,11 +669,7 @@ proc_setup(int i)
 			dup2(nullfd, 0);
 		}
 
-		if (services[i].log_out[1] != -1)
-			dup2(services[i].log_out[1], 1);
-		else if (globallog[1] > 0)
-			dup2(globallog[1], 1);
-		// else keep fd 1 to /dev/console
+		child_output(i);
 
 		exec1("setup", instance);
 		_exit(111);
@@ -679,11 +732,7 @@ proc_finish(int i)
 			_exit(127);
 
 		dup2(nullfd, 0);
-		if (services[i].log_out[1] != -1)
-			dup2(services[i].log_out[1], 1);
-		else if (globallog[1] > 0)
-			dup2(globallog[1], 1);
-		// else keep fd 1 to /dev/console
+		child_output(i);
 
 		setsid();
 
@@ -2431,6 +2480,8 @@ main(int argc, char *argv[])
 
 	if (argc == 2)
 		servicedir = argv[1];
+	if (getenv("NITRO_JOURNAL"))
+		journal_path = getenv("NITRO_JOURNAL");
 	if (real_pid1 && (strcmp(servicedir, "S") == 0 || strcmp(servicedir, "single") == 0))
 		servicedir = "/etc/nitro.single";
 

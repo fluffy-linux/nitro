@@ -85,6 +85,21 @@ it enters state
 If this is a symlink to another service directory,
 the standard output of the service is connected
 to the standard input of the target service using a pipe.
+Otherwise, if journald's stdout stream socket
+.Pa /run/systemd/journal/stdout
+accepts a connection, the standard output and standard error of
+.Pa setup ,
+.Pa run
+and
+.Pa finish
+are connected to it, behind a stream header naming the service:
+journald labels each line with the identifier
+.Ar name
+and the unit
+.Ar name Ns .service .
+Otherwise the standard output goes to
+.Sy LOG
+while it runs, else to the console.
 .It Pa finish
 After the service has exited, this script is run
 with two arguments, the exit status of the service
@@ -149,6 +164,9 @@ and the system shuts down/reboots.
 .El
 .Sh ENVIRONMENT
 .Bl -tag -width Ds
+.It Ev NITRO_JOURNAL
+The path of journald's stdout stream socket instead of
+.Pa /run/systemd/journal/stdout .
 .It Ev NITRO_STATE_FD
 Set by
 .Nm
