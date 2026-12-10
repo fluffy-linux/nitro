@@ -125,6 +125,25 @@ Then
 .Nm
 considers the service UP.
 .El
+.Sh CGROUPS
+On Linux, as pid 1,
+.Nm
+runs each service's
+.Pa setup ,
+.Pa run
+and
+.Pa finish
+in a cgroup of its own,
+.Pa /sys/fs/cgroup/system.slice/ Ns Ar name Ns .service ,
+made when it first starts there, as systemd names a service's;
+journald labels everything a process in it logs with
+.Ar name Ns .service .
+The cgroup is removed when the service is down and no process is left in it.
+.Sy SYS
+stays in the cgroup of
+.Nm .
+Without a cgroup2 file system there, services run in the cgroup of
+.Nm .
 .Sh SOCKET CONFIGURATION
 .Nm
 uses a single Unix socket for control.
@@ -166,6 +185,10 @@ and the system shuts down/reboots.
 .El
 .Sh ENVIRONMENT
 .Bl -tag -width Ds
+.It Ev NITRO_CGROUP
+The cgroup2 directory to make services' cgroups under instead of
+.Pa /sys/fs/cgroup ,
+also when not pid 1.
 .It Ev NITRO_JOURNAL
 The path of journald's stdout stream socket instead of
 .Pa /run/systemd/journal/stdout .

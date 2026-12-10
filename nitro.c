@@ -15,7 +15,9 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/vfs.h>
 #include <sched.h>
+#define CGROUP2_SUPER_MAGIC 0x63677270  /* linux/magic.h */
 #endif
 #ifdef __NetBSD__
 #include <sys/mount.h>
@@ -151,6 +153,7 @@ char notifypath[256];
 const char *control_socket_path;
 const char *servicedir = "/etc/nitro";
 const char *journal_path = "/run/systemd/journal/stdout";
+const char *cgroup_root;        /* the cgroup2 tree services' go in, or none */
 
 long total_reaps;
 long total_sv_reaps;
@@ -428,6 +431,60 @@ notification_fd(int i)
 	return n;
 }
 
+/* service_cgroup: service I's cgroup into BUF, as systemd names a
+ * service's: CGROUP_ROOT/system.slice/NAME.service (a name starting
+ * with _ escaped by another _, as systemd's cg_escape does), which
+ * journald turns back into _SYSTEMD_UNIT=NAME.service for anything a
+ * process in it logs.  -1 without one: no cgroup_root, or SYS, which
+ * stays in nitro's. */
+static int
+service_cgroup(int i, char *buf, char *bufe)
+{
+	if (!cgroup_root || strcmp(services[i].name, "SYS") == 0)
+		return -1;
+	sprn(buf, bufe, services[i].name[0] == '_' ?
+	    "%s/system.slice/_%s.service" : "%s/system.slice/%s.service",
+	    cgroup_root, services[i].name);
+	return 0;
+}
+
+/* join_cgroup: the child of service I (its setup, run or finish) moved
+ * into the service's cgroup, made if missing, with every process it
+ * starts after; in the child, so nitro does no more than before.
+ * Nothing if cgroup_root isn't a cgroup2 file system (not mounted yet:
+ * SYS/setup mounts it) or the cgroup can't be made or joined: the
+ * child stays in nitro's cgroup, as before. */
+static void
+join_cgroup(int i)
+{
+#ifdef __linux__
+	char path[PATH_MAX];
+	char procs[PATH_MAX];
+	struct statfs sfs;
+
+	if (service_cgroup(i, path, path + sizeof path) < 0)
+		return;
+	if (statfs(cgroup_root, &sfs) < 0 || sfs.f_type != CGROUP2_SUPER_MAGIC)
+		return;
+
+	char *slash = strrchr(path, '/');
+	*slash = 0;
+	mkdir(path, 0755);      /* system.slice, if missing */
+	*slash = '/';
+	if (mkdir(path, 0755) < 0 && errno != EEXIST)
+		return;
+
+	sprn(procs, procs + sizeof procs, "%s/cgroup.procs", path);
+	int fd = open(procs, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	(void)! write(fd, "0\n", 2);   /* 0: the writer */
+	close(fd);
+#else
+	(void)i;
+#endif
+}
+
 /* journal_stream: fds 1 and 2 of service i's child connected to
  * journald's stdout stream socket (journal_path), as systemd connects
  * a unit's: the stream header first, which names the service, so that
@@ -548,6 +605,7 @@ proc_launch(int i)
 			_exit(127);
 
 		setsid();
+		join_cgroup(i);
 
 		if (strcmp(services[i].name, "LOG") == 0) {
 			dup2(globallog[0], 0);
@@ -667,6 +725,7 @@ proc_setup(int i)
 			_exit(111);
 
 		setsid();
+		join_cgroup(i);
 
 		if (strcmp(services[i].name, "SYS") == 0) {
 			// keep fd connected to console, acquire controlling tty
@@ -738,6 +797,7 @@ proc_finish(int i)
 		if (chdir_at(i, &instance) < 0)
 			_exit(127);
 
+		join_cgroup(i);
 		dup2(nullfd, 0);
 		child_output(i);
 
@@ -836,6 +896,11 @@ proc_cleanup(int i)
 		close(services[i].readypipe);
 		services[i].readypipe = -1;
 	}
+
+	/* its cgroup gone with it, unless a process of it is left */
+	char cgroup[PATH_MAX];
+	if (service_cgroup(i, cgroup, cgroup + sizeof cgroup) == 0)
+		rmdir(cgroup);
 
 	if (global_state != GLBL_UP) {
 		if (services[i].log_in[0] > 0) {
@@ -2489,6 +2554,9 @@ main(int argc, char *argv[])
 		servicedir = argv[1];
 	if (getenv("NITRO_JOURNAL"))
 		journal_path = getenv("NITRO_JOURNAL");
+	cgroup_root = getenv("NITRO_CGROUP");
+	if (!cgroup_root && pid1)
+		cgroup_root = "/sys/fs/cgroup";
 	if (real_pid1 && (strcmp(servicedir, "S") == 0 || strcmp(servicedir, "single") == 0))
 		servicedir = "/etc/nitro.single";
 
