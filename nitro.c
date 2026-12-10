@@ -135,9 +135,10 @@ struct service {
 	char /* enum process_state */ state;
 #endif
 	char seen;
+	char has_fdstore;       /* its directory has an fdstore file */
 } services[MAXSV];
 
-#define FIXFD 2
+#define FIXFD 3
 struct pollfd fds[FIXFD + MAXSV];
 
 #define IS_LOG(i) (services[i].log_in[0] != -1)
@@ -154,6 +155,18 @@ const char *control_socket_path;
 const char *servicedir = "/etc/nitro";
 const char *journal_path = "/run/systemd/journal/stdout";
 const char *cgroup_root;        /* the cgroup2 tree services' go in, or none */
+
+/* the fd store: descriptors services with an fdstore file gave nitro to
+ * keep (sd_notify's FDSTORE=1, on the socket NOTIFY_SOCKET names),
+ * handed back each time the service starts again (LISTEN_FDS) */
+#define FDSTOREMAX 1024
+struct {
+	int fd;
+	char name[64];          /* the service whose it is */
+} fdstore[FDSTOREMAX];
+int nfdstore;
+int sdnotifysock = -1;
+char sdnotifypath[sizeof ((struct sockaddr_un *)0)->sun_path];
 
 long total_reaps;
 long total_sv_reaps;
@@ -366,6 +379,8 @@ take_dir(int i)
 	if (services[i].dirfd >= 0)
 		close(services[i].dirfd);
 	services[i].dirfd = open(services[i].dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	services[i].has_fdstore = services[i].dirfd >= 0 &&
+	    faccessat(services[i].dirfd, "fdstore", F_OK, 0) == 0;
 	return services[i].dirfd;
 }
 
@@ -485,6 +500,194 @@ join_cgroup(int i)
 #endif
 }
 
+/* fdstore_prune: the fd store without the descriptors whose other end
+ * is gone (the stream a journald kept: its service's end closed). */
+static void
+fdstore_prune()
+{
+	struct pollfd p[FDSTOREMAX];
+
+	for (int k = 0; k < nfdstore; k++) {
+		p[k].fd = fdstore[k].fd;
+		p[k].events = 0;
+	}
+	if (poll(p, nfdstore, 0) <= 0)
+		return;
+	for (int k = nfdstore - 1; k >= 0; k--)
+		if (p[k].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+			close(fdstore[k].fd);
+			fdstore[k] = fdstore[--nfdstore];
+		}
+}
+
+/* fdstore_drop: service I's stored descriptors closed: it was taken
+ * down, or failed for good, not restarted. */
+static void
+fdstore_drop(int i)
+{
+	for (int k = nfdstore - 1; k >= 0; k--)
+		if (strcmp(fdstore[k].name, services[i].name) == 0) {
+			close(fdstore[k].fd);
+			fdstore[k] = fdstore[--nfdstore];
+		}
+}
+
+/* fdstore_pass: in the child of service I's run, its stored
+ * descriptors moved to 3, 4, ... and named by LISTEN_FDS and
+ * LISTEN_PID, as systemd passes a unit's, and NOTIFY_SOCKET, where it
+ * gives nitro descriptors to keep; *ALIVE, the pipe that tells nitro
+ * exec failed, lifted above them. */
+static void
+fdstore_pass(int i, int *alive)
+{
+	int n = 0;
+	for (int k = 0; k < nfdstore; k++)
+		if (strcmp(fdstore[k].name, services[i].name) == 0)
+			n++;
+
+	if (n > 0) {
+		int tmp[FDSTOREMAX];
+		int m = 0;
+		*alive = fcntl(*alive, F_DUPFD_CLOEXEC, 3 + n);
+		for (int k = 0; k < nfdstore; k++)
+			if (strcmp(fdstore[k].name, services[i].name) == 0)
+				tmp[m++] = fcntl(fdstore[k].fd, F_DUPFD_CLOEXEC, 3 + n);
+		for (int k = 0; k < n; k++)
+			dup2(tmp[k], 3 + k);    /* not close-on-exec */
+	}
+
+	static char sock[sizeof sdnotifypath + 16], fds[32], pid[32];
+	char **env = child_environ;
+	int nenv = 0;
+	while (env[nenv])
+		nenv++;
+	static char *newenv[256];
+	char **e = newenv;
+	if (nenv + 4 > 256)
+		return;         /* an environment too big to add to */
+	int j = 0;
+	for (int k = 0; k < nenv; k++)
+		if (strncmp(env[k], "NOTIFY_SOCKET=", 14) != 0 &&
+		    strncmp(env[k], "LISTEN_FDS=", 11) != 0 &&
+		    strncmp(env[k], "LISTEN_PID=", 11) != 0 &&
+		    strncmp(env[k], "LISTEN_FDNAMES=", 15) != 0)
+			e[j++] = env[k];
+	if (sdnotifysock >= 0) {
+		sprn(sock, sock + sizeof sock, "NOTIFY_SOCKET=%s", sdnotifypath);
+		e[j++] = sock;
+	}
+	if (n > 0) {
+		steprl(stecpy(fds, fds + sizeof fds, "LISTEN_FDS="), fds + sizeof fds, n);
+		steprl(stecpy(pid, pid + sizeof pid, "LISTEN_PID="), pid + sizeof pid, getpid());
+		e[j++] = fds;
+		e[j++] = pid;
+	}
+	e[j] = 0;
+	child_environ = e;
+}
+
+/* handle_sdnotify_sock: sd_notify(3) messages from services: FDSTORE=1
+ * with descriptors (SCM_RIGHTS) from the run process of a service with
+ * an fdstore file keeps them in the fd store; every other message, and
+ * the descriptors it carries, is ignored. */
+void
+handle_sdnotify_sock()
+{
+#ifdef __linux__
+	for (;;) {
+		char buf[4096];
+		union {
+			struct cmsghdr h;
+			char b[CMSG_SPACE(sizeof (struct ucred)) +
+			    CMSG_SPACE(sizeof (int) * 16)];
+		} ctl;
+		struct iovec iov = { buf, sizeof buf - 1 };
+		struct msghdr mh = {
+			.msg_iov = &iov, .msg_iovlen = 1,
+			.msg_control = &ctl, .msg_controllen = sizeof ctl,
+		};
+		ssize_t r = recvmsg(sdnotifysock, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+		if (r < 0)
+			return;
+		buf[r] = 0;
+
+		pid_t sender = 0;
+		int *fdv = 0;
+		int nfd = 0;
+		for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+			if (c->cmsg_level != SOL_SOCKET)
+				continue;
+			if (c->cmsg_type == SCM_CREDENTIALS) {
+				struct ucred uc;
+				memcpy(&uc, CMSG_DATA(c), sizeof uc);
+				sender = uc.pid;
+			} else if (c->cmsg_type == SCM_RIGHTS) {
+				fdv = (int *)CMSG_DATA(c);
+				nfd = (c->cmsg_len - CMSG_LEN(0)) / sizeof (int);
+			}
+		}
+
+		int i = -1;
+		for (int j = 0; j < max_service && sender > 0; j++)
+			if (services[j].pid == sender && services[j].has_fdstore)
+				i = j;
+		int store = i >= 0 && !(mh.msg_flags & MSG_CTRUNC) &&
+		    (strncmp(buf, "FDSTORE=1\n", 10) == 0 ||
+		    strcmp(buf, "FDSTORE=1") == 0 ||
+		    strstr(buf, "\nFDSTORE=1\n") ||
+		    (strlen(buf) >= 10 && strcmp(buf + strlen(buf) - 10, "\nFDSTORE=1") == 0));
+		if (store)
+			fdstore_prune();
+		for (int k = 0; k < nfd; k++) {
+			int fd;
+			memcpy(&fd, fdv + k, sizeof fd);
+			if (store && nfdstore < FDSTOREMAX) {
+				fdstore[nfdstore].fd = fd;
+				stecpy(fdstore[nfdstore].name,
+				    fdstore[nfdstore].name + sizeof fdstore[nfdstore].name,
+				    services[i].name);
+				nfdstore++;
+			} else {
+				close(fd);
+			}
+		}
+	}
+#endif
+}
+
+/* open_sdnotify_socket: NOTIFY_SOCKET's, sdnotifypath (DIR/sd-notify,
+ * beside the control socket), credentials passed with each message;
+ * none if it can't be made (services with an fdstore file then get no
+ * NOTIFY_SOCKET) or not on Linux.  ADOPT, if not -1, is the one nitro
+ * had before it re-executed itself. */
+void
+open_sdnotify_socket(const char *dir, int adopt)
+{
+	sprn(sdnotifypath, sdnotifypath + sizeof sdnotifypath, "%s/sd-notify", dir);
+	sdnotifysock = adopt;
+#ifdef __linux__
+	if (adopt != -1)
+		return;
+
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	stecpy(addr.sun_path, addr.sun_path + sizeof addr.sun_path, sdnotifypath);
+	unlink(sdnotifypath);
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	int one = 1;
+	mode_t mask = umask(0077);
+	if (fd < 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) < 0 ||
+	    bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+		prn(2, "- nitro: no sd_notify socket: errno=%d\n", errno);
+		if (fd >= 0)
+			close(fd);
+		fd = -1;
+	}
+	umask(mask);
+	sdnotifysock = fd;
+#endif
+}
+
 /* journal_stream: fds 1 and 2 of service i's child connected to
  * journald's stdout stream socket (journal_path), as systemd connects
  * a unit's: the stream header first, which names the service, so that
@@ -598,6 +801,9 @@ proc_launch(int i)
 		services[i].readypipe = readypipe[0];
 	}
 
+	if (services[i].has_fdstore)
+		fdstore_prune();
+
 	pid_t child = fork();
 	if (child == 0) {
 		char *instance;
@@ -618,6 +824,9 @@ proc_launch(int i)
 
 			child_output(i);
 		}
+
+		if (services[i].has_fdstore)
+			fdstore_pass(i, &alivepipefd[1]);
 
 		if (notificationfd > 0)
 			dup2(readypipe[1], notificationfd);
@@ -950,6 +1159,7 @@ proc_zap(int i) {
 
 		if (services[i].dirfd >= 0)
 			close(services[i].dirfd);
+		fdstore_drop(i);
 		if (max_service > 0) {
 			services[i] = services[--max_service];
 		} else {
@@ -1113,11 +1323,13 @@ process_step(int i, enum process_events ev)
 		case PROC_ONESHOT:
 		case PROC_SHUTDOWN:
 		case PROC_DOWN:                /* set DOWN from finish script */
+			fdstore_drop(i);
 			proc_cleanup(i);
 			proc_zap(i);
 			break;
 
 		case PROC_FATAL:
+			fdstore_drop(i);
 			proc_cleanup(i);
 			services[i].state = PROC_FATAL;
 			notify(i);
@@ -1508,6 +1720,8 @@ open_control_socket(int adopt)
 		notifydir = opendir(notifypath);
 		if (!notifydir)
 			fatal("could not create notify dir %s: errno=%d\n", notifypath, errno);
+
+		open_sdnotify_socket(dir, adopt != -1 ? sdnotifysock : -1);
 	}
 
 	if (adopt != -1) {
@@ -1641,7 +1855,7 @@ handle_ready_pipe(int j)
  * state it doesn't know.  That works only if every format, past and
  * future, starts so: the preamble is the one part of the state no
  * format may change. */
-#define STATE_VERSION "nitro-state 3"
+#define STATE_VERSION "nitro-state 4"
 
 static char *
 put_str(char *p, char *e, const char *s)
@@ -1682,6 +1896,9 @@ keep_fds(int keep)
 		set_cloexec(services[i].readypipe, !keep);
 		set_cloexec(services[i].dirfd, !keep);
 	}
+	set_cloexec(sdnotifysock, !keep);
+	for (int k = 0; k < nfdstore; k++)
+		set_cloexec(fdstore[k].fd, !keep);
 }
 
 /* save_state: nitro's state into FD: the preamble, the way back (SELFFD,
@@ -1701,6 +1918,7 @@ save_state(int fd, int selffd, int oldns, int binfd, const char *reply)
 	p = put_str(p, e, STATE_VERSION);
 	p = put_num(p, e, max_service);
 	p = put_num(p, e, controlsock);
+	p = put_num(p, e, sdnotifysock);
 	p = put_num(p, e, globallog[0]);
 	p = put_num(p, e, globallog[1]);
 	p = put_num(p, e, total_reaps);
@@ -1728,6 +1946,18 @@ save_state(int fd, int selffd, int oldns, int binfd, const char *reply)
 		p = put_num(p, e, services[i].log_out[1]);
 		p = put_num(p, e, services[i].readypipe);
 		p = put_num(p, e, services[i].dirfd);
+		p = put_num(p, e, services[i].has_fdstore);
+		if (p == e || safe_write(fd, buf, p - buf) < 0)
+			return -1;
+	}
+
+	p = put_num(buf, e, nfdstore);
+	if (p == e || safe_write(fd, buf, p - buf) < 0)
+		return -1;
+	for (int k = 0; k < nfdstore; k++) {
+		p = buf;
+		p = put_str(p, e, fdstore[k].name);
+		p = put_num(p, e, fdstore[k].fd);
 		if (p == e || safe_write(fd, buf, p - buf) < 0)
 			return -1;
 	}
@@ -1826,6 +2056,7 @@ restore_state(int fd, int back[2], char *reply, size_t replylen)
 	if (!p || max_service < 0 || max_service >= MAXSV)
 		goto broken;
 	controlsock = get_num(&p, e);
+	sdnotifysock = get_num(&p, e);
 	globallog[0] = get_num(&p, e);
 	globallog[1] = get_num(&p, e);
 	total_reaps = get_num(&p, e);
@@ -1850,6 +2081,14 @@ restore_state(int fd, int back[2], char *reply, size_t replylen)
 		services[i].log_out[1] = get_num(&p, e);
 		services[i].readypipe = get_num(&p, e);
 		services[i].dirfd = get_num(&p, e);
+		services[i].has_fdstore = get_num(&p, e);
+	}
+	nfdstore = get_num(&p, e);
+	if (!p || nfdstore < 0 || nfdstore > FDSTOREMAX)
+		goto broken;
+	for (int k = 0; k < nfdstore; k++) {
+		stecpy(fdstore[k].name, fdstore[k].name + sizeof fdstore[k].name, get_str(&p, e));
+		fdstore[k].fd = get_num(&p, e);
 	}
 	if (!p)
 		goto broken;
@@ -2478,6 +2717,7 @@ slayall()
 
 #define CHLD 0
 #define CTRL 1
+#define SDNT 2
 
 int
 main(int argc, char *argv[])
@@ -2635,6 +2875,8 @@ main(int argc, char *argv[])
 	fds[CHLD].events = POLLIN;
 	fds[CTRL].fd = controlsock;
 	fds[CTRL].events = POLLIN;
+	fds[SDNT].fd = sdnotifysock;
+	fds[SDNT].events = POLLIN;
 
 	while (1) {
 		deadline now = time_now();
@@ -2705,6 +2947,9 @@ again:
 		if (fds[CTRL].revents & POLLIN) {
 			handle_control_sock();
 		}
+
+		if (fds[SDNT].revents & POLLIN)
+			handle_sdnotify_sock();
 
 		for (int j = FIXFD; j < max_fd; j++) {
 			if (fds[j].revents)

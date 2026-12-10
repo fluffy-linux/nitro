@@ -124,6 +124,31 @@ only the newline is relevant.
 Then
 .Nm
 considers the service UP.
+.It Pa fdstore
+If this file exists (on Linux),
+.Pa run
+is started with
+.Ev NOTIFY_SOCKET
+naming a socket of
+.Nm ,
+.Pa sd-notify
+beside the control socket.
+File descriptors the process sends there with an
+.Xr sd_notify 3
+message of
+.Dq FDSTORE=1
+are kept by
+.Nm
+and passed again each time the service is restarted, as fd 3 and up,
+with
+.Ev LISTEN_FDS
+and
+.Ev LISTEN_PID ,
+as systemd passes a unit's file descriptor store.
+One whose other end is closed is dropped;
+all are dropped when the service is taken down or fails for good.
+They are kept across
+.Cm Reexec .
 .El
 .Sh CGROUPS
 On Linux, as pid 1,
