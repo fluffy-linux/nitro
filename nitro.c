@@ -116,6 +116,7 @@ enum process_events {
 struct service {
 	char name[64];
 	char dir[PATH_MAX];     /* its directory, for name@x that of name@ */
+	int dirfd;              /* that directory, opened when it starts */
 	deadline startstop;
 	deadline deadline;
 	int timeout;
@@ -345,13 +346,39 @@ stat_slash(const char *dir, const char *name, struct stat *st)
 	return stat(buf, st);
 }
 
+#ifndef O_PATH
+#define O_PATH O_RDONLY
+#endif
+
+/* take_dir: service I's directory opened as its dirfd, the one before
+ * closed.  Everything nitro reads of a service (setup, run, finish,
+ * notification-fd, down-signal, log) is read through it, so a service
+ * is stopped by the directory it started from even once that is gone
+ * from where nitro found it (a package removed, a Reexec into a mount
+ * namespace without it).  -1 if it can't be opened, errno set. */
+static int
+take_dir(int i)
+{
+	if (services[i].dirfd >= 0)
+		close(services[i].dirfd);
+	services[i].dirfd = open(services[i].dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	return services[i].dirfd;
+}
+
+/* stat_at: NAME in service I's directory, as stat(2) sees it. */
+static int
+stat_at(int i, const char *name, struct stat *st)
+{
+	return fstatat(services[i].dirfd, name, st, 0);
+}
+
 static int
 chdir_at(int i, char **instance)
 {
 	*instance = strchr(services[i].name, '@');
 	if (*instance)
 		(*instance)++;
-	return chdir(services[i].dir);
+	return fchdir(services[i].dirfd);
 }
 
 int
@@ -382,10 +409,7 @@ void slayall();
 int
 notification_fd(int i)
 {
-	char buf[PATH_MAX];
-	sprn(buf, buf + sizeof buf, "%s/notification-fd", services[i].dir);
-
-	int fd = open(buf, O_RDONLY | O_CLOEXEC);
+	int fd = openat(services[i].dirfd, "notification-fd", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
 
@@ -409,13 +433,13 @@ proc_launch(int i)
 	services[i].setuppid = 0;
 
 	struct stat st;
-	if (stat_slash(services[i].dir, "run", &st) < 0 && errno == ENOENT) {
+	if (stat_at(i, "run", &st) < 0 && errno == ENOENT) {
 		services[i].pid = 0;
 		services[i].startstop = time_now();
 		services[i].state = PROC_ONESHOT;
 		services[i].timeout = 0;
 		services[i].deadline = 0;
-		if (stat_slash(services[i].dir, ".", &st) < 0 && errno == ENOENT)
+		if (stat_at(i, ".", &st) < 0 && errno == ENOENT)
 			goto fatal;
 		notify(i);
 
@@ -552,8 +576,21 @@ proc_setup(int i)
 				break;
 			}
 
+	/* each start takes the directory the service is found in now */
+	if (take_dir(i) < 0) {
+		prn(2, "- nitro: can't open %s: errno=%d\n", services[i].dir, errno);
+		services[i].state = PROC_FATAL;
+		services[i].wstatus = -1;
+		services[i].pid = 0;
+		services[i].startstop = time_now();
+		services[i].timeout = 0;
+		services[i].deadline = 0;
+		notify(i);
+		return;
+	}
+
 	struct stat st;
-	if (stat_slash(services[i].dir, "setup", &st) < 0 && errno == ENOENT) {
+	if (stat_at(i, "setup", &st) < 0 && errno == ENOENT) {
 		services[i].state = PROC_SETUP;
 		process_step(i, EVNT_SETUP);
 		return;
@@ -611,7 +648,7 @@ proc_finish(int i)
 		return;
 
 	struct stat st;
-	if (stat_slash(services[i].dir, "finish", &st) < 0 && errno == ENOENT) {
+	if (stat_at(i, "finish", &st) < 0 && errno == ENOENT) {
 		process_step(i, EVNT_FINISHED);
 		return;
 	}
@@ -676,10 +713,7 @@ proc_finish(int i)
 int
 downsig(int i)
 {
-	char buf[PATH_MAX];
-	sprn(buf, buf + sizeof buf, "%s/down-signal", services[i].dir);
-
-	int fd = open(buf, O_RDONLY | O_CLOEXEC);
+	int fd = openat(services[i].dirfd, "down-signal", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return SIGTERM;
 
@@ -793,6 +827,8 @@ proc_zap(int i) {
 
 		dprn("can garbage-collect %s\n", services[i].name);
 
+		if (services[i].dirfd >= 0)
+			close(services[i].dirfd);
 		if (max_service > 0) {
 			services[i] = services[--max_service];
 		} else {
@@ -1093,6 +1129,7 @@ add_service(const char *name)
 	services[i].log_in[1] = -1;
 
 	services[i].readypipe = -1;
+	services[i].dirfd = -1;
 
 	if (strcmp(services[i].name, "LOG") == 0)
 		services[i].log_in[0] = PENDING_FD;
@@ -1100,6 +1137,12 @@ add_service(const char *name)
 refresh_log:
 	if (found)
 		stecpy(services[i].dir, services[i].dir + sizeof services[i].dir, dir);
+	/* one not started takes the directory found now; a started one
+	   keeps the one it started from (take_dir) */
+	if (found && (services[i].state == PROC_DOWN ||
+	    services[i].state == PROC_FATAL ||
+	    services[i].state == PROC_DELAY))
+		take_dir(i);
  	if (services[i].log_out[1] == PENDING_FD)
 		return i;
 
@@ -1107,13 +1150,11 @@ refresh_log:
 	services[i].log_out[1] = -1;
 
 	char log_target[PATH_MAX];
-	char log_link[PATH_MAX];
 	char *instance = strchr(name, '@');
 	if (instance)
 		instance++;
-	sprn(log_link, log_link + sizeof log_link, "%s/log", services[i].dir);
 
-	ssize_t r = readlink(log_link, log_target, sizeof log_target - 1);
+	ssize_t r = readlinkat(services[i].dirfd, "log", log_target, sizeof log_target - 1);
 	if (r < 0) {
 		if (errno == EINVAL)
 			prn(2, "warning: ignoring log, it is not a symlink: %s\n", name);
@@ -1479,7 +1520,7 @@ handle_ready_pipe(int j)
  * state it doesn't know.  That works only if every format, past and
  * future, starts so: the preamble is the one part of the state no
  * format may change. */
-#define STATE_VERSION "nitro-state 2"
+#define STATE_VERSION "nitro-state 3"
 
 static char *
 put_str(char *p, char *e, const char *s)
@@ -1503,7 +1544,7 @@ set_cloexec(int fd, int on)
 }
 
 /* keep_fds: the descriptors the services' state refers to (the control
- * socket, the log pipes, the readiness pipes) kept open across exec
+ * socket, the log pipes, the readiness pipes, the directories) kept open across exec
  * (KEEP), or closed on exec again (not KEEP), as nitro has them while
  * it runs, so that a service started later inherits none of them. */
 static void
@@ -1518,6 +1559,7 @@ keep_fds(int keep)
 		set_cloexec(services[i].log_out[0], !keep);
 		set_cloexec(services[i].log_out[1], !keep);
 		set_cloexec(services[i].readypipe, !keep);
+		set_cloexec(services[i].dirfd, !keep);
 	}
 }
 
@@ -1564,6 +1606,7 @@ save_state(int fd, int selffd, int oldns, int binfd, const char *reply)
 		p = put_num(p, e, services[i].log_out[0]);
 		p = put_num(p, e, services[i].log_out[1]);
 		p = put_num(p, e, services[i].readypipe);
+		p = put_num(p, e, services[i].dirfd);
 		if (p == e || safe_write(fd, buf, p - buf) < 0)
 			return -1;
 	}
@@ -1685,6 +1728,7 @@ restore_state(int fd, int back[2], char *reply, size_t replylen)
 		services[i].log_out[0] = get_num(&p, e);
 		services[i].log_out[1] = get_num(&p, e);
 		services[i].readypipe = get_num(&p, e);
+		services[i].dirfd = get_num(&p, e);
 	}
 	if (!p)
 		goto broken;

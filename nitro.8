@@ -24,6 +24,17 @@ component matches every name, such as
 .Ql /sw/*/etc/nitro:/etc/nitro ;
 a service in a later directory overrides one of the same name
 in an earlier one.
+.Nm
+keeps open the directory each service was started from
+and reads the service's files through it,
+so a service whose directory is gone
+(removed, or absent from the mount namespace
+.Nm
+re-executed into)
+is still stopped with its own
+.Pa down-signal
+and
+.Pa finish .
 .Pp
 When used as init, and the argument
 .Ar dir
