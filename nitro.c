@@ -142,6 +142,10 @@ struct service {
 struct pollfd fds[FIXFD + MAXSV];
 
 #define IS_LOG(i) (services[i].log_in[0] != -1)
+/* stopped last at shutdown, once every other service is down: the log
+   services, and one with an fd store, which may hold the others' output
+   (journald) */
+#define STOPS_LAST(i) (IS_LOG(i) || services[i].has_fdstore)
 #define PENDING_FD (-666)
 
 int max_service;
@@ -1645,7 +1649,7 @@ do_stop_services()
 
 	int up = 0;
 	for (int i = 0; i < max_service; i++) {
-		if (IS_LOG(i))
+		if (STOPS_LAST(i))
 			continue;
 
 		process_step(i, EVNT_WANT_DOWN);
@@ -2972,7 +2976,7 @@ again:
 				if (!(services[i].state == PROC_DOWN ||
 				    services[i].state == PROC_FATAL)) {
 					up++;
-					if (IS_LOG(i))
+					if (STOPS_LAST(i))
 						uplog++;
 				}
 			}
@@ -2981,7 +2985,7 @@ again:
 				if (up == uplog) {
 					dprn("signalling %d log processes\n", uplog);
 					for (int i = 0; i < max_service; i++)
-						if (IS_LOG(i))
+						if (STOPS_LAST(i))
 							process_step(i, EVNT_WANT_DOWN);
 				}
 			} else {

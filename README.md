@@ -244,7 +244,8 @@ this allows you to filter and distribute logs.  Multiple services can
 point to the same log service. ( Note that writes bigger than 4k may be
 interleaved according to POSIX.)
 
-On shutdown, services which are not log services are shut down first.
+On shutdown, services which are not log services, and have no `fdstore`
+file, are shut down first.
 
 For capturing logs, consider using programs like s6-log, runit's
 svlogd, or use logger(1) to transfer logs into syslog.

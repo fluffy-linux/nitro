@@ -149,6 +149,8 @@ One whose other end is closed is dropped;
 all are dropped when the service is taken down or fails for good.
 They are kept across
 .Cm Reexec .
+A service with this file is stopped last at shutdown, with the log services,
+as it may hold the other services' output (journald does).
 .El
 .Sh CGROUPS
 On Linux, as pid 1,
