@@ -38,8 +38,9 @@ EOF_FIN
     events.poll_for(["UP", "sv_a"])
     system("nitroctl Reexec ./nitro")  or raise "Reexec failed"
     pidof("sv_a") > 0  or raise "sv_a not kept"
-    FileUtils.mkdir_p("#{svdir}/../moved")
-    gone = "#{svdir}/../moved/sv_a-#{$$}"
+    moved = Dir.mktmpdir("nitro-moved-")
+    at_exit { FileUtils.remove_entry(moved) }
+    gone = "#{moved}/sv_a"
     File.rename("#{svdir}/sv_a", gone)
     system("nitroctl rescan")  or raise "rescan failed"
     wait_for("finish ran") { File.exist?("#{gone}/finished") }
