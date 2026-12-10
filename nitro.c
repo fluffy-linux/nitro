@@ -1464,12 +1464,22 @@ handle_ready_pipe(int j)
 /* Re-executing in place, keeping the services (reexec, nitroctl
  * Reexec): nitro's state goes to its next program in a memfd, as
  * text, each field followed by a NUL, its number in the environment
- * (NITRO_STATE_FD), which the next nitro takes out again
- * (take_state_fd).  The services are nitro's children and stay so
- * across the exec, so the next nitro waits for them as this one would
- * have: none is stopped or started by it.  STATE_VERSION names the
- * format; a nitro reads only its own. */
-#define STATE_VERSION "nitro-state 1"
+ * (NITRO_STATE_FD), which the next nitro takes out again (take_env).
+ * The services are nitro's children and stay so across the exec, so
+ * the next nitro waits for them as this one would have: none is
+ * stopped or started by it.  STATE_VERSION names the format; a nitro
+ * reads only its own.
+ *
+ * Before the version comes the way back, a preamble of two descriptors
+ * kept open across the exec: the program that re-executed (its
+ * /proc/self/exe) and its mount namespace (-1 when it did not change
+ * namespace).  A next program that can't take the state over (another
+ * format, a broken state) goes back by them (go_back), with the same
+ * state, so the services are not lost and pid 1 does not panic for a
+ * state it doesn't know.  That works only if every format, past and
+ * future, starts so: the preamble is the one part of the state no
+ * format may change. */
+#define STATE_VERSION "nitro-state 2"
 
 static char *
 put_str(char *p, char *e, const char *s)
@@ -1511,17 +1521,20 @@ keep_fds(int keep)
 	}
 }
 
-/* save_state: nitro's state into FD: the format's version, the
- * globals the next nitro needs (with BINFD, the program's descriptor,
- * for it to close, and REPLY, the address of whoever asked, for it to
- * answer), then each service's record. */
+/* save_state: nitro's state into FD: the preamble, the way back (SELFFD,
+ * this program, and OLDNS, its namespace or -1), the format's version,
+ * the globals the next nitro needs (with BINFD, the program's
+ * descriptor, for it to close, and REPLY, the address of whoever
+ * asked, for it to answer), then each service's record. */
 static int
-save_state(int fd, int binfd, const char *reply)
+save_state(int fd, int selffd, int oldns, int binfd, const char *reply)
 {
 	char buf[PATH_MAX + 1024];
 	char *e = buf + sizeof buf;
 	char *p = buf;
 
+	p = put_num(p, e, selffd);
+	p = put_num(p, e, oldns);
 	p = put_str(p, e, STATE_VERSION);
 	p = put_num(p, e, max_service);
 	p = put_num(p, e, controlsock);
@@ -1558,29 +1571,37 @@ save_state(int fd, int binfd, const char *reply)
 	return 0;
 }
 
-/* take_state_fd: NITRO_STATE_FD's number, taken out of the environment
- * (the services inherit nitro's); -1 when nitro was not re-executed. */
-static int
-take_state_fd()
+/* take_env: the value of the environment variable NAME= (given with
+ * its '='), taken out of the environment (the services inherit
+ * nitro's); 0 when there is none. */
+static char *
+take_env(const char *name)
 {
+	size_t n = strlen(name);
 	for (char **e = environ; *e; e++)
-		if (strncmp(*e, "NITRO_STATE_FD=", 15) == 0) {
-			int fd = atoi(*e + 15);
+		if (strncmp(*e, name, n) == 0) {
+			char *v = *e + n;
 			do
 				e[0] = e[1];
 			while (*e++);
-			return fd;
+			return v;
 		}
-	return -1;
+	return 0;
 }
 
-static char *
+/* get_str, get_num: the next field of the state at *P, which ends at
+ * E.  A state too short, or a number that is none, sets *P to 0, and
+ * every field after it is empty, so restore_state checks only now and
+ * then. */
+static const char *
 get_str(char **p, char *e)
 {
 	char *s = *p;
-	char *nul = memchr(s, 0, e - s);
-	if (!nul)
-		fatal("re-executed with a short state\n");
+	char *nul = s ? memchr(s, 0, e - s) : 0;
+	if (!nul) {
+		*p = 0;
+		return "";
+	}
 	*p = nul + 1;
 	return s;
 }
@@ -1588,35 +1609,64 @@ get_str(char **p, char *e)
 static long
 get_num(char **p, char *e)
 {
-	return strtol(get_str(p, e), 0, 10);
+	const char *s = get_str(p, e);
+	char *end;
+	long n = strtol(s, &end, 10);
+	if (end == s || *end)
+		*p = 0;
+	return n;
 }
 
 /* restore_state: nitro's state as the nitro that re-executed it saved
  * it in FD (save_state), the services as they were; REPLY, whom to
- * answer.  Fatal if it can't be read: the services would be lost. */
-static void
-restore_state(int fd, char *reply, size_t replylen)
+ * answer.  -1 if this program can't take it over (no state, another
+ * format, a broken one), why logged, and BACK the way back read from
+ * the preamble (go_back), BACK[0] -1 if not even that could be read.
+ * Taken over, the way back is closed with the program's descriptor:
+ * this program stays. */
+static int
+restore_state(int fd, int back[2], char *reply, size_t replylen)
 {
+	back[0] = back[1] = -1;
+
 	struct stat st;
-	if (fstat(fd, &st) < 0 || st.st_size == 0)
-		fatal("re-executed without a state: errno=%d\n", errno);
+	if (fstat(fd, &st) < 0 || st.st_size == 0) {
+		prn(2, "- nitro: re-executed without a state: errno=%d\n", errno);
+		return -1;
+	}
 	char *s = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (s == MAP_FAILED)
-		fatal("re-executed, but can't read its state: errno=%d\n", errno);
+	if (s == MAP_FAILED) {
+		prn(2, "- nitro: re-executed, but can't read its state: errno=%d\n", errno);
+		return -1;
+	}
 	char *e = s + st.st_size;
 	char *p = s;
 
-	if (strcmp(get_str(&p, e), STATE_VERSION) != 0)
-		fatal("re-executed with a state of another format\n");
+	/* the preamble first, which every format has: from here on, a
+	   state this program can't take is gone back with */
+	int self = get_num(&p, e);
+	int oldns = get_num(&p, e);
+	if (!p) {
+		prn(2, "- nitro: re-executed with a state without a way back\n");
+		munmap(s, st.st_size);
+		return -1;
+	}
+	back[0] = self;
+	back[1] = oldns;
+
+	if (strcmp(get_str(&p, e), STATE_VERSION) != 0) {
+		prn(2, "- nitro: re-executed with a state of another format\n");
+		goto fail;
+	}
 	max_service = get_num(&p, e);
-	if (max_service < 0 || max_service >= MAXSV)
-		fatal("re-executed with %d services\n", max_service);
+	if (!p || max_service < 0 || max_service >= MAXSV)
+		goto broken;
 	controlsock = get_num(&p, e);
 	globallog[0] = get_num(&p, e);
 	globallog[1] = get_num(&p, e);
 	total_reaps = get_num(&p, e);
 	total_sv_reaps = get_num(&p, e);
-	close(get_num(&p, e));
+	int binfd = get_num(&p, e);
 	stecpy(reply, reply + replylen, get_str(&p, e));
 
 	for (int i = 0; i < max_service; i++) {
@@ -1636,9 +1686,60 @@ restore_state(int fd, char *reply, size_t replylen)
 		services[i].log_out[1] = get_num(&p, e);
 		services[i].readypipe = get_num(&p, e);
 	}
+	if (!p)
+		goto broken;
 
 	munmap(s, st.st_size);
+	close(binfd);
+	close(back[0]);
+	if (back[1] != -1)
+		close(back[1]);
 	close(fd);
+	return 0;
+
+broken:
+	prn(2, "- nitro: re-executed with a broken state\n");
+fail:
+	munmap(s, st.st_size);
+	return -1;
+}
+
+/* go_back: the way back from a re-exec whose state this program can't
+ * take over (restore_state): the program that re-executed, BACK[0],
+ * executed again, in its namespace BACK[1] unless it is -1, with the
+ * same arguments, the environment this program was given and the same
+ * state, STATEFD, read from its start again, and NITRO_REEXEC_FAILED
+ * set, so that it answers whoever asked that nitro did not re-execute
+ * (readopt).  The signals are still blocked, as reexec left them, and
+ * every descriptor the state names still open, as nothing in main
+ * before restore_state closes one; keep_fds(0) comes after.  Fatal
+ * only if there is nothing left to go back to: no way back in the
+ * state, a way back that fails, or a program that went back already
+ * (FAILED) and can't take its own state either. */
+static void
+go_back(int statefd, int back[2], int failed)
+{
+	if (back[0] == -1 || failed)
+		fatal("nothing to go back to, the services are lost\n");
+	prn(2, "- nitro: going back to the program that re-executed\n");
+
+	size_t n = 0;
+	while (environ[n])
+		n++;
+	char *env[n + 3];
+	char state_env[32];
+	memcpy(env, environ, n * sizeof env[0]);
+	steprl(stecpy(state_env, state_env + sizeof state_env, "NITRO_STATE_FD="),
+	    state_env + sizeof state_env, statefd);
+	env[n] = state_env;
+	env[n + 1] = (char *)"NITRO_REEXEC_FAILED=1";
+	env[n + 2] = 0;
+
+	if (lseek(statefd, 0, SEEK_SET) < 0 ||
+	    (back[1] != -1 && setns(back[1], CLONE_NEWNS) < 0))
+		fatal("can't go back: errno=%d\n", errno);
+	fexecve(back[0], nitro_argv, env);
+	fatal("can't go back: errno=%d\n", errno);
 }
 
 /* exec_in: the exec of reexec, its last step: the program BINFD
@@ -1689,13 +1790,15 @@ exec_in(int binfd, int nsfd, int oldns, int statefd)
  * next nitro), and setns(2) and the exec, one right after the other:
  * nitro is never in the new namespace running anything but the exec.
  * BIN's descriptor is kept open across the exec, so that BIN may be a
- * script too (run by /dev/fd/N); the next nitro closes it.  Returns
- * only if it failed, errno set, nitro back as it was, in its
- * namespace. */
+ * script too (run by /dev/fd/N); the next nitro closes it.  So are the
+ * way back, this program and its namespace (save_state), for a next
+ * program that can't take the state over.  Returns only if it failed,
+ * errno set, nitro back as it was, in its namespace. */
 static int
 reexec(const char *bin, const char *ns, const char *reply)
 {
 	int binfd = -1;
+	int selffd = -1;
 	int nsfd = -1;
 	int oldns = -1;
 	int statefd = -1;
@@ -1707,11 +1810,12 @@ reexec(const char *bin, const char *ns, const char *reply)
 	}
 
 	binfd = open(bin, O_RDONLY);
-	if (binfd < 0)
+	selffd = open("/proc/self/exe", O_RDONLY);
+	if (binfd < 0 || selffd < 0)
 		goto fail;
 	if (*ns) {
 		nsfd = open(ns, O_RDONLY | O_CLOEXEC);
-		oldns = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
+		oldns = open("/proc/self/ns/mnt", O_RDONLY);
 		if (nsfd < 0 || oldns < 0)
 			goto fail;
 		/* setns refuses a mount namespace to a process sharing its
@@ -1723,7 +1827,7 @@ reexec(const char *bin, const char *ns, const char *reply)
 	}
 	statefd = memfd_create("nitro-state", 0);
 	if (statefd < 0 ||
-	    save_state(statefd, binfd, reply) < 0 ||
+	    save_state(statefd, selffd, oldns, binfd, reply) < 0 ||
 	    lseek(statefd, 0, SEEK_SET) < 0)
 		goto fail;
 
@@ -1734,6 +1838,8 @@ fail:
 	err = errno;
 	if (binfd >= 0)
 		close(binfd);
+	if (selffd >= 0)
+		close(selffd);
 	if (nsfd >= 0)
 		close(nsfd);
 	if (oldns >= 0)
@@ -1748,16 +1854,21 @@ fail:
  * service added since starts, one gone stops), whoever asked answered
  * (REPLY), anything that happened meanwhile (a service that exited)
  * handled at once (the self-pipe), and the signals blocked by reexec
- * unblocked. */
+ * unblocked.  FAILED: this is the program that re-executed, gone back
+ * to (go_back), and whoever asked is told that nitro did not
+ * re-execute. */
 static void
-readopt(const char *reply)
+readopt(const char *reply, int failed)
 {
-	prn(2, "- nitro: re-executed, %d services kept\n", max_service);
+	if (failed)
+		prn(2, "- nitro: back, not re-executed, %d services kept\n", max_service);
+	else
+		prn(2, "- nitro: re-executed, %d services kept\n", max_service);
 	keep_fds(0);
 	rescan();
 	if (*reply) {
 		struct sockaddr_un addr = { 0 };
-		unsigned char ok[] = { 0, 0, T_OK };
+		unsigned char ok[] = { 0, 0, failed ? T_ESRCH : T_OK };
 		addr.sun_family = AF_UNIX;
 		stecpy(addr.sun_path, addr.sun_path + sizeof addr.sun_path, reply);
 		sendto(controlsock, ok, sizeof ok, MSG_DONTWAIT,
@@ -2288,13 +2399,19 @@ main(int argc, char *argv[])
 		fatal("selfpipe pipe: errno=%d\n", errno);
 
 	/* re-executed by reexec: the services as they were, and whom to
-	   answer; signals are blocked until they are back */
+	   answer; signals are blocked until they are back.  A state this
+	   program can't take is gone back with; NITRO_REEXEC_FAILED, this
+	   is the program gone back to */
 	int restored = 0;
 	char reply[sizeof ((struct sockaddr_un *)0)->sun_path] = "";
 #ifdef __linux__
-	int statefd = take_state_fd();
-	if (statefd != -1) {
-		restore_state(statefd, reply, sizeof reply);
+	char *state = take_env("NITRO_STATE_FD=");
+	int failed = take_env("NITRO_REEXEC_FAILED=") != 0;
+	if (state) {
+		int statefd = atoi(state);
+		int back[2];
+		if (restore_state(statefd, back, reply, sizeof reply) < 0)
+			go_back(statefd, back, failed);
 		restored = 1;
 	}
 #endif
@@ -2330,7 +2447,7 @@ main(int argc, char *argv[])
 	char path[PATH_MAX];
 	if (restored) {
 #ifdef __linux__
-		readopt(reply);
+		readopt(reply, failed);
 #endif
 	} else if (sys_file("setup", path, path + sizeof path) == 0 &&
 	    stat(path, &st) == 0) {

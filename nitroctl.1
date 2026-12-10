@@ -134,6 +134,15 @@ If the re-execution fails,
 carries on as before and
 .Nm
 exits with status 1.
+The same holds if
+.Ar program
+can't take over the state of
+.Nm nitro
+(one of another format, or a broken one):
+.Ar program
+then executes the program
+.Nm nitro
+was again, in the namespace it was in, with the same state.
 .El
 .Pp
 Note that requesting multiple transitions in a single invocation
