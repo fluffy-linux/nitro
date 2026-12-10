@@ -114,6 +114,14 @@ If this file exists, the service is not brought up automatically.
 If this file exists, the first character of it encodes the signal
 .Pq see Xr nitroctl 1
 that is sent to the service to bring it down, else SIGTERM.
+.It Pa keep-leftovers
+If this file exists, the processes the service leaves in its cgroup
+when it stops are kept running there
+.Pq see Sx CGROUPS ,
+as systemd's
+.Ql KillMode=process
+keeps them;
+a getty has it, so that what a login leaves running outlives it.
 .It Pa notification-fd
 If this file exists and contains a number, the service will be started
 having the file descriptor with this number connected to a pipe.
@@ -165,6 +173,32 @@ in a cgroup of its own,
 made when it first starts there, as systemd names a service's;
 journald labels everything a process in it logs with
 .Ar name Ns .service .
+.Pp
+Once the service's own processes are gone
+.Po
+.Pa run
+and
+.Pa finish ,
+or a
+.Pa setup
+that failed
+.Pc ,
+whatever they left in the cgroup is killed:
+.Nm
+writes
+.Pa cgroup.kill ,
+which sends SIGKILL to every process in the cgroup and below it,
+those forked meanwhile too, and logs how many it killed.
+Before the service is down, or started again, it waits for the cgroup to be
+empty, at most 7 seconds; a process still there then
+.Pq in an uninterruptible sleep
+is logged and left, and the cgroup kept.
+So no process of a service's last run is still running,
+or holding what the next one needs, when it starts again.
+A service with a
+.Pa keep-leftovers
+file is not killed so.
+.Pp
 The cgroup is removed when the service is down and no process is left in it.
 .Sy SYS
 stays in the cgroup of

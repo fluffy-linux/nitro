@@ -3,7 +3,9 @@ require './t/case'
 # a cgroup per service, NITRO_CGROUP/system.slice/NAME.service, which
 # its setup, run, finish and every process they start are in; SYS in
 # nitro's own; removed once the service is down and nothing is left in
-# it.  As root, with cgroup2 (a cgroup of this test's, under its own).
+# it, kept while something is (sv_a keeps what it leaves: its
+# keep-leftovers file; t/2006 kills it).  As root, with cgroup2 (a
+# cgroup of this test's, under its own).
 def cgroup_of(pid)
   File.read("/proc/#{pid}/cgroup")[/^0::(.*)$/, 1]
 end
@@ -47,6 +49,7 @@ sleep 100 &
 echo $! > ../a.child
 exec sleep 100
 EOF_A
+             "sv_a/keep-leftovers" => "",
              "sv_t@/run!" => <<EOF_T, "_u/run!" => <<EOF_U do |svdir|
 #!/bin/sh
 exec sleep 100

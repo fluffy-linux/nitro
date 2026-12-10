@@ -136,10 +136,12 @@ struct service {
 #endif
 	char seen;
 	char has_fdstore;       /* its directory has an fdstore file */
+	int cgevents;           /* its cgroup's cgroup.events while what its
+	                           processes left there dies (kill_leftovers) */
 } services[MAXSV];
 
 #define FIXFD 3
-struct pollfd fds[FIXFD + MAXSV];
+struct pollfd fds[FIXFD + 2*MAXSV];   /* a readiness pipe and a cgroup.events each */
 
 #define IS_LOG(i) (services[i].log_in[0] != -1)
 /* stopped last at shutdown, once every other service is down: the log
@@ -502,6 +504,124 @@ join_cgroup(int i)
 #else
 	(void)i;
 #endif
+}
+
+/* cgroup_open: FILE of service I's cgroup, opened with FLAGS; -1
+ * without one (no cgroup_root, SYS, or none made). */
+static int
+cgroup_open(int i, const char *file, int flags)
+{
+	char path[PATH_MAX];
+
+	if (service_cgroup(i, path, path + sizeof path) < 0)
+		return -1;
+	sprn(path + strlen(path), path + sizeof path, "/%s", file);
+	return open(path, flags | O_CLOEXEC);
+}
+
+/* populated: whether the cgroup.events FD says a process is in its
+ * cgroup (or below).  Reading it also rearms poll, which wakes (POLLPRI)
+ * at its next change. */
+static int
+populated(int fd)
+{
+	char buf[256];
+	ssize_t n = pread(fd, buf, sizeof buf - 1, 0);
+	buf[n > 0 ? n : 0] = 0;
+	return strstr(buf, "populated 1") != 0;
+}
+
+/* kill_leftovers: what service I's processes left in its cgroup, its own
+ * (setup, run, finish) gone: a child that escaped them, a daemon one
+ * started.  The cgroup.events of its cgroup if anything is left, after
+ * every process in the cgroup and below it was sent SIGKILL at once
+ * (cgroup.kill, which no fork or move escapes, Linux 5.14); -1 if none
+ * is left, or the service keeps what it leaves: its directory has a
+ * keep-leftovers file (systemd's KillMode=process; a getty, whose
+ * logins' background jobs outlive them), or it has no cgroup. */
+static int
+kill_leftovers(int i)
+{
+	if (services[i].dirfd >= 0 &&
+	    faccessat(services[i].dirfd, "keep-leftovers", F_OK, 0) == 0)
+		return -1;
+	int fd = cgroup_open(i, "cgroup.events", O_RDONLY);
+	if (fd < 0)
+		return -1;
+	if (!populated(fd)) {
+		close(fd);
+		return -1;
+	}
+
+	/* how many, for the log: the cgroup's own processes */
+	int n = 0;
+	int procs = cgroup_open(i, "cgroup.procs", O_RDONLY);
+	if (procs >= 0) {
+		char buf[4096];
+		ssize_t r;
+		while ((r = read(procs, buf, sizeof buf)) > 0)
+			for (ssize_t k = 0; k < r; k++)
+				n += buf[k] == '\n';
+		close(procs);
+	}
+
+	int kfd = cgroup_open(i, "cgroup.kill", O_WRONLY);
+	if (kfd < 0 || write(kfd, "1", 1) != 1) {
+		prn(2, "- nitro: can't kill what %s left: errno=%d\n",
+		    services[i].name, errno);
+		if (kfd >= 0)
+			close(kfd);
+		close(fd);
+		return -1;
+	}
+	close(kfd);
+	prn(2, "- nitro: %s: killed %d leftover processes\n", services[i].name, n);
+	return fd;
+}
+
+/* finished: service I's finish done, or none run: what it left killed
+ * (kill_leftovers) and waited for, at most TIMEOUT_SIGKILL, before it
+ * is finished (leftovers_gone); at once if nothing is left.  So it
+ * counts as down, and starts again, only once nothing of its last run
+ * holds what the next one needs (a port, a lock). */
+static void
+finished(int i)
+{
+	services[i].cgevents = kill_leftovers(i);
+	if (services[i].cgevents < 0) {
+		process_step(i, EVNT_FINISHED);
+		return;
+	}
+	services[i].timeout = TIMEOUT_SIGKILL;
+	services[i].deadline = 0;
+}
+
+/* leftovers_gone: what service I left is gone, or it's waited for no
+ * longer (STUCK: a process in uninterruptible sleep, which SIGKILL ends
+ * only when it wakes; its cgroup is kept, and the next start uses it):
+ * the service is finished. */
+static void
+leftovers_gone(int i, int stuck)
+{
+	if (stuck)
+		prn(2, "- nitro: %s: leftover processes alive after SIGKILL, its cgroup kept\n",
+		    services[i].name);
+	close(services[i].cgevents);
+	services[i].cgevents = -1;
+	services[i].timeout = 0;
+	services[i].deadline = 0;
+	process_step(i, EVNT_FINISHED);
+}
+
+/* waiting_leftovers: whether service I is waiting for what it left to
+ * die, as a Reexec leaves it: none of its own processes, yet a timeout,
+ * which no other state but DELAY has without one.  The next nitro opens
+ * its cgroup.events again (readopt): the descriptor is not kept. */
+static int
+waiting_leftovers(int i)
+{
+	return services[i].state != PROC_DELAY && services[i].timeout > 0 &&
+	    !services[i].pid && !services[i].setuppid && !services[i].finishpid;
 }
 
 /* fdstore_prune: the fd store without the descriptors whose other end
@@ -976,12 +1096,12 @@ proc_setup(int i)
 void
 proc_finish(int i)
 {
-	if (services[i].finishpid)
+	if (services[i].finishpid || services[i].cgevents >= 0)
 		return;
 
 	struct stat st;
 	if (stat_at(i, "finish", &st) < 0 && errno == ENOENT) {
-		process_step(i, EVNT_FINISHED);
+		finished(i);
 		return;
 	}
 
@@ -1028,7 +1148,7 @@ proc_finish(int i)
 	} else if (child < 0) {
 		/* fork failed, skip over the finish script */
 		prn(2, "- nitro: can't fork %s/%s: errno=%d\n", services[i].name, "finish", errno);
-		process_step(i, EVNT_FINISHED);
+		finished(i);
 		return;
 	}
 
@@ -1179,6 +1299,22 @@ process_step(int i, enum process_events ev)
 	dprn("process %s[%d] state %d step %d\n",
 	    services[i].name, services[i].pid,
 	    services[i].state, ev);
+
+	/* waiting for what it left to die (finished): the service is still
+	   stopping, and what it's asked meanwhile decides only what follows
+	   once it is finished, as the state does for EVNT_FINISHED */
+	if (services[i].cgevents >= 0) {
+		if (ev == EVNT_TIMEOUT)
+			leftovers_gone(i, 1);
+		else if (ev == EVNT_WANT_DOWN)
+			services[i].state = PROC_SHUTDOWN;
+		else if (global_state == GLBL_UP && (ev == EVNT_WANT_RESTART ||
+		    (ev == EVNT_WANT_UP && (services[i].state == PROC_SHUTDOWN ||
+		    services[i].state == PROC_DOWN ||
+		    services[i].state == PROC_FATAL))))
+			services[i].state = PROC_RESTART;
+		return;
+	}
 
 	switch (ev) {
 	case EVNT_WANT_UP:
@@ -1467,6 +1603,7 @@ add_service(const char *name)
 
 	services[i].readypipe = -1;
 	services[i].dirfd = -1;
+	services[i].cgevents = -1;
 
 	if (strcmp(services[i].name, "LOG") == 0)
 		services[i].log_in[0] = PENDING_FD;
@@ -1840,6 +1977,19 @@ handle_ready_pipe(int j)
 	}
 }
 
+/* handle_cgevents: the cgroup.events of a service waiting for what it
+ * left to die (finished) changed: finished if its cgroup is empty now */
+void
+handle_cgevents(int j)
+{
+	for (int i = 0; i < max_service; i++)
+		if (fds[j].fd == services[i].cgevents) {
+			if (!populated(services[i].cgevents))
+				leftovers_gone(i, 0);
+			break;
+		}
+}
+
 #ifdef __linux__
 /* Re-executing in place, keeping the services (reexec, nitroctl
  * Reexec): nitro's state goes to its next program in a memfd, as
@@ -2086,6 +2236,7 @@ restore_state(int fd, int back[2], char *reply, size_t replylen)
 		services[i].readypipe = get_num(&p, e);
 		services[i].dirfd = get_num(&p, e);
 		services[i].has_fdstore = get_num(&p, e);
+		services[i].cgevents = -1;
 	}
 	nfdstore = get_num(&p, e);
 	if (!p || nfdstore < 0 || nfdstore > FDSTOREMAX)
@@ -2273,6 +2424,14 @@ readopt(const char *reply, int failed)
 	else
 		prn(2, "- nitro: re-executed, %d services kept\n", max_service);
 	keep_fds(0);
+	/* a service that was waiting for what it left to die waits again,
+	   or is finished if that's gone meanwhile */
+	for (int i = 0; i < max_service; i++)
+		if (waiting_leftovers(i)) {
+			services[i].cgevents = cgroup_open(i, "cgroup.events", O_RDONLY);
+			if (services[i].cgevents < 0 || !populated(services[i].cgevents))
+				leftovers_gone(i, 0);
+		}
 	rescan();
 	if (*reply) {
 		struct sockaddr_un addr = { 0 };
@@ -2522,6 +2681,11 @@ has_died(pid_t pid, int status)
 					notify(i);
 					process_step(i, EVNT_EXITED);
 				} else {
+					/* what it left killed; the delay
+					   before it runs again is the wait */
+					int fd = kill_leftovers(i);
+					if (fd >= 0)
+						close(fd);
 					services[i].state = PROC_DELAY;
 					services[i].timeout = DELAY_RESPAWN;
 					services[i].deadline = 0;
@@ -2546,7 +2710,7 @@ has_died(pid_t pid, int status)
 				// When down or restart is requested during
 				// setup, skip straight to finished as the main
 				// process didn't run yet.
-				process_step(i, EVNT_FINISHED);
+				finished(i);
 			}
 
 			return;
@@ -2576,7 +2740,7 @@ has_died(pid_t pid, int status)
 				process_step(i, EVNT_FINISHED);
 				do_stop_services();
 			} else {
-				process_step(i, EVNT_FINISHED);
+				finished(i);
 			}
 
 			return;
@@ -2895,6 +3059,11 @@ again:
 				fds[max_fd].events = POLLIN;
 				max_fd++;
 			}
+			if (services[i].cgevents != -1) {
+				fds[max_fd].fd = services[i].cgevents;
+				fds[max_fd].events = POLLPRI;
+				max_fd++;
+			}
 
 			if (services[i].timeout <= 0)
 				continue;
@@ -2956,7 +3125,9 @@ again:
 			handle_sdnotify_sock();
 
 		for (int j = FIXFD; j < max_fd; j++) {
-			if (fds[j].revents)
+			if (fds[j].revents & POLLPRI)
+				handle_cgevents(j);
+			else if (fds[j].revents)
 				handle_ready_pipe(j);
 		}
 
