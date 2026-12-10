@@ -97,6 +97,8 @@ journald labels each line with the identifier
 .Ar name
 and the unit
 .Ar name Ns .service .
+Such a service starts with SIGPIPE ignored, as systemd starts its units,
+so that journald going away doesn't kill it.
 Otherwise the standard output goes to
 .Sy LOG
 while it runs, else to the console.

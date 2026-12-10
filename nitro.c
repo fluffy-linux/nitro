@@ -466,6 +466,13 @@ journal_stream(int i)
 	dup2(fd, 1);
 	dup2(fd, 2);
 	close(fd);
+
+	/* SIGPIPE ignored, as systemd has it for every unit
+	   (IgnoreSIGPIPE=yes): journald gone (stopped, crashed, restarted)
+	   closes the stream, and a service writing to it then gets EPIPE
+	   instead of being killed for it */
+	struct sigaction sa = { .sa_handler = SIG_IGN };
+	sigaction(SIGPIPE, &sa, 0);
 	return 0;
 
 fail:
